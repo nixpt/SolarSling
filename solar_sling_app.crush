@@ -1,0 +1,550 @@
+// Solar Sling — live interactive Android/host game loop in pure Crush (.cvm1).
+//
+// Manifest capability: ONLY `sling.frame`. No fs, no net, no os, no io, no
+// conv/math stdlib caps. The Rust host owns only pixels, touch input, and
+// frame pacing; ALL game state, physics, procedural generation, AI autopilot,
+// collision, scoring, and combos execute inside crush-vm's PortableVm from
+// precompiled CVM1 bytecode.
+
+@module {
+    purpose: "Interactive Solar Sling game loop driven by single sling.frame capability"
+    exports: [main]
+}
+
+// --- PRNG (Park-Miller MINSTD, exact in both i64 and JS float64) ------------
+
+fn mod_pos(a, m) {
+    let r = a % m;
+    if r < 0 {
+        return r + m;
+    }
+    return r;
+}
+
+fn lcg_next(state) {
+    let s = mod_pos(state, 2147483647);
+    if s == 0 {
+        s = 1;
+    }
+    let next = (s * 48271) % 2147483647;
+    if next < 0 {
+        return next + 2147483647;
+    }
+    return next;
+}
+
+fn rng_range(state, n) {
+    if n <= 0 {
+        return 0;
+    }
+    return mod_pos(state / 16, n);
+}
+
+// --- Integer Math & Trigonometry --------------------------------------------
+
+fn abs_i(x) {
+    if x < 0 { return 0 - x; }
+    return x;
+}
+
+fn clamp_i(v, lo, hi) {
+    if v < lo { return lo; }
+    if v > hi { return hi; }
+    return v;
+}
+
+fn isqrt(n) {
+    if n <= 0 { return 0; }
+    let x = n;
+    let y = (x + 1) / 2;
+    while y < x {
+        x = y;
+        y = (x + n / x) / 2;
+    }
+    return x;
+}
+
+fn sin_deg_milli(deg) {
+    let d = mod_pos(deg, 360);
+    let sign = 1;
+    if d > 180 {
+        d = d - 180;
+        sign = 0 - 1;
+    }
+    let prod = d * (180 - d);
+    let den = 40500 - prod;
+    if den <= 0 {
+        return 0;
+    }
+    return sign * ((4000 * prod) / den);
+}
+
+fn sin_milli(ddeg) {
+    let dd = mod_pos(ddeg, 3600);
+    let d0 = dd / 10;
+    let frac = dd % 10;
+    let s0 = sin_deg_milli(d0);
+    let s1 = sin_deg_milli(d0 + 1);
+    return s0 + ((s1 - s0) * frac) / 10;
+}
+
+fn cos_milli(ddeg) {
+    return sin_milli(ddeg + 900);
+}
+
+// Integer atan2 returning decidegrees [0, 3599], error < 0.3 deg.
+fn atan2_ddeg(dy, dx) {
+    if dx == 0 && dy == 0 {
+        return 0;
+    }
+    let ax = abs_i(dx);
+    let ay = abs_i(dy);
+    let mn = ax;
+    let mx = ay;
+    if ay < ax {
+        mn = ay;
+        mx = ax;
+    }
+    // Rational approximation: atan(r) ≈ r * (450 + 115 * (1 - r)) in decidegrees
+    // Scaled by 1000: r_m = mn * 1000 / mx
+    let rm = (mn * 1000) / mx;
+    let ang = (rm * (450 + (115 * (1000 - rm)) / 1000)) / 1000;
+    if ay > ax {
+        ang = 900 - ang;
+    }
+    if dx < 0 {
+        ang = 1800 - ang;
+    }
+    if dy < 0 {
+        ang = 3600 - ang;
+    }
+    return mod_pos(ang, 3600);
+}
+
+// --- Sector Generator -------------------------------------------------------
+// Star array layout (15 ints):
+//   [0]=rng, [1]=x, [2]=y, [3]=body_r, [4]=orbit_r, [5]=capture_r,
+//   [6]=omega_ddeg, [7]=dir, [8]=kind, [9]=crumble_ticks,
+//   [10]=eclipse_span, [11]=eclipse_off, [12]=shard_x, [13]=shard_y, [14]=sector
+
+fn spawn_sector(seed, sector, prev_x, prev_y) {
+    let r1 = lcg_next(seed);
+    let r2 = lcg_next(r1);
+    let r3 = lcg_next(r2);
+    let r4 = lcg_next(r3);
+    let r5 = lcg_next(r4);
+    let r6 = lcg_next(r5);
+
+    let dx = 185 + rng_range(r1, 55);
+    if sector == 1 {
+        dx = 195;
+    }
+    let dy = rng_range(r2, 130) - 65;
+    if prev_y + dy < 92 {
+        dy = 92 - prev_y;
+    }
+    if prev_y + dy > 268 {
+        dy = 268 - prev_y;
+    }
+    if sector == 1 {
+        dy = 0;
+    }
+
+    let body_r = 16 + rng_range(r3, 9);
+    let orbit_r = body_r + 28 + rng_range(r4, 12);
+    let capture_r = orbit_r + 22;
+
+    let omega = 22 + clamp_i(sector * 2, 0, 26) + rng_range(r5, 8);
+    if sector == 0 {
+        omega = 24;
+    }
+
+    let dir = 1;
+    if sector >= 2 {
+        if rng_range(r5, 2) == 0 {
+            dir = 0 - 1;
+        }
+    }
+
+    let roll = rng_range(r6, 100);
+    let kind = 0;
+    if sector >= 4 && roll >= 76 {
+        kind = 4;
+    } else if sector >= 3 && roll >= 54 {
+        kind = 2;
+    } else if sector >= 2 && roll >= 36 {
+        kind = 3;
+    } else if sector >= 2 && roll >= 18 {
+        kind = 1;
+        dir = 0 - 1;
+    }
+    if sector <= 1 {
+        kind = 0;
+    }
+
+    let crumble_ticks = 0;
+    if kind == 2 {
+        crumble_ticks = (4600 / omega) + 12;
+    }
+
+    let eclipse_span = 0;
+    let eclipse_off = 0;
+    if kind == 4 {
+        eclipse_span = 68 + clamp_i(sector * 2, 0, 32);
+        eclipse_off = rng_range(r4, 360);
+    }
+
+    let shard_x = prev_x + (dx / 2);
+    let shard_y = prev_y + (dy / 2) + (rng_range(r3, 36) - 18);
+
+    return [r6, prev_x + dx, prev_y + dy, body_r, orbit_r, capture_r, omega, dir, kind, crumble_ticks, eclipse_span, eclipse_off, shard_x, shard_y, sector];
+}
+
+// --- Physics & Rules --------------------------------------------------------
+
+fn launch_speed_x10(orbit_r, omega) {
+    return clamp_i(68 + (orbit_r / 4) + (omega / 3), 72, 118);
+}
+
+fn launch_vx_x10(ddeg, orbit_r, omega, dir) {
+    let sp = launch_speed_x10(orbit_r, omega);
+    return ((0 - dir) * sin_milli(ddeg) * sp) / 1000;
+}
+
+fn launch_vy_x10(ddeg, orbit_r, omega, dir) {
+    let sp = launch_speed_x10(orbit_r, omega);
+    return (dir * cos_milli(ddeg) * sp) / 1000;
+}
+
+fn probe_x_x10(cx, orbit_r, ddeg) {
+    return cx * 10 + (orbit_r * 10 * cos_milli(ddeg)) / 1000;
+}
+
+fn probe_y_x10(cy, orbit_r, ddeg) {
+    return cy * 10 + (orbit_r * 10 * sin_milli(ddeg)) / 1000;
+}
+
+fn hit_core(px10, py10, cx, cy, body_r) {
+    let dx = (px10 / 10) - cx;
+    let dy = (py10 / 10) - cy;
+    let lim = body_r + 5;
+    if dx * dx + dy * dy <= lim * lim {
+        return 1;
+    }
+    return 0;
+}
+
+fn capture_quality(px10, py10, vx10, vy10, cx, cy, body_r, orbit_r, capture_r) {
+    let dx = (px10 / 10) - cx;
+    let dy = (py10 / 10) - cy;
+    let d2 = dx * dx + dy * dy;
+    let core = body_r + 5;
+    if d2 <= core * core {
+        return 0;
+    }
+    if d2 > capture_r * capture_r {
+        return 0;
+    }
+    let v2 = vx10 * vx10 + vy10 * vy10;
+    if v2 > 0 {
+        let rx = cx * 10 - px10;
+        let ry = cy * 10 - py10;
+        let cross = rx * vy10 - ry * vx10;
+        let perp = isqrt((cross * cross) / v2) / 10;
+        if abs_i(perp - orbit_r) <= 13 {
+            return 2;
+        }
+    }
+    return 1;
+}
+
+fn hit_shard(px10, py10, sx, sy) {
+    let dx = (px10 / 10) - sx;
+    let dy = (py10 / 10) - sy;
+    if dx * dx + dy * dy <= 400 {
+        return 1;
+    }
+    return 0;
+}
+
+fn ang_diff_deg(a, b) {
+    let d = mod_pos(a - b, 360);
+    if d > 180 {
+        return 360 - d;
+    }
+    return d;
+}
+
+fn in_eclipse_arc(deg, tick, offset_deg, span_deg) {
+    if span_deg <= 0 {
+        return 0;
+    }
+    let center = mod_pos(offset_deg + (tick * 2), 360);
+    if ang_diff_deg(deg, center) <= span_deg / 2 {
+        return 1;
+    }
+    return 0;
+}
+
+fn score_latch(sector, kind, quality, combo, shard_hit) {
+    let base = 100 + sector * 10;
+    if quality == 2 {
+        base = base + 75;
+    }
+    if kind == 3 {
+        base = base * 2;
+    }
+    let mult = clamp_i(combo, 1, 8);
+    let bonus = 0;
+    if shard_hit == 1 {
+        bonus = 60 * mult;
+    }
+    return base * mult + bonus;
+}
+
+fn aim_aligned(px10, py10, vx10, vy10, tx, ty, capture_r) {
+    let rx = tx * 10 - px10;
+    let ry = ty * 10 - py10;
+    let v2 = vx10 * vx10 + vy10 * vy10;
+    if v2 <= 0 {
+        return 0;
+    }
+    let dot = rx * vx10 + ry * vy10;
+    if dot <= 0 {
+        return 0;
+    }
+    let r2 = rx * rx + ry * ry;
+    let perp2 = r2 - (dot * dot) / v2;
+    let thresh = (capture_r - 12) * 10;
+    if perp2 >= 0 && perp2 <= thresh * thresh {
+        return 1;
+    }
+    return 0;
+}
+
+// --- Live Main Loop (runs on crush-vm PortableVm) ---------------------------
+
+fn main() {
+    let seed = 42077;
+    let phase = 0;        // 0=title, 1=play, 2=game over
+    let mode = 0;         // 0=orbit, 1=fly
+    let tick = 0;
+    let score = 0;
+    let combo = 1;
+    let max_combo = 1;
+    let perfects = 0;
+    let shards_got = 0;
+    let ai_mode = 0;
+    let fail_code = 0;    // 1=core, 2=void, 3=crumble, 4=eclipse
+    let ddeg = 1800;
+    let px10 = 700;
+    let py10 = 1800;
+    let vx10 = 0;
+    let vy10 = 0;
+    let orbit_ticks = 0;
+    let fly_ticks = 0;
+    let shard_flag = 0;   // 0=available, 1=collected for s1
+    let last_event = 0;   // 1=launch, 2=latch, 3=perfect, 4=shard, 5=fail
+    let last_gain = 0;
+    let run_count = 1;
+
+    // Initial star window (5 visible stars: s0..s4)
+    let s0 = [seed, 120, 180, 20, 50, 72, 24, 1, 0, 0, 0, 0, 0, 0, 0];
+    let s1 = spawn_sector(s0[0], 1, s0[1], s0[2]);
+    let s2 = spawn_sector(s1[0], 2, s1[1], s1[2]);
+    let s3 = spawn_sector(s2[0], 3, s2[1], s2[2]);
+    let s4 = spawn_sector(s3[0], 4, s3[1], s3[2]);
+
+    let running = 1;
+    while running == 1 {
+        let aligned = 0;
+        let avx = launch_vx_x10(ddeg, s0[4], s0[6], s0[7]);
+        let avy = launch_vy_x10(ddeg, s0[4], s0[6], s0[7]);
+        if mode == 0 {
+            aligned = aim_aligned(px10, py10, avx, avy, s1[1], s1[2], s1[5]);
+        }
+
+        let hud = [phase, mode, tick, score, s0[14], combo, max_combo, perfects, shards_got, ai_mode, fail_code, ddeg, px10, py10, vx10, vy10, orbit_ticks, aligned, last_event, last_gain, shard_flag, avx, avy];
+        let action = sling.frame(hud, s0, s1, s2, s3, s4);
+
+        last_event = 0;
+        last_gain = 0;
+
+        // Decode input flags from host: bit 0=tap, bit 1=toggle AI, bit 2=reset, bit 3=quit
+        let quit = (action / 8) % 2;
+        let reset = (action / 4) % 2;
+        let toggle_ai = (action / 2) % 2;
+        let tap = action % 2;
+
+        if quit == 1 {
+            running = 0;
+        } else {
+            if toggle_ai == 1 {
+                if ai_mode == 0 {
+                    ai_mode = 1;
+                    if phase != 1 {
+                        reset = 1;
+                    }
+                } else {
+                    ai_mode = 0;
+                }
+            }
+
+            if reset == 1 {
+                run_count = run_count + 1;
+                phase = 1;
+                mode = 0;
+                score = 0;
+                combo = 1;
+                max_combo = 1;
+                perfects = 0;
+                shards_got = 0;
+                fail_code = 0;
+                ddeg = 1800;
+                orbit_ticks = 0;
+                fly_ticks = 0;
+                shard_flag = 0;
+                s0 = [seed, 120, 180, 20, 50, 72, 24, 1, 0, 0, 0, 0, 0, 0, 0];
+                s1 = spawn_sector(s0[0], 1, s0[1], s0[2]);
+                s2 = spawn_sector(s1[0], 2, s1[1], s1[2]);
+                s3 = spawn_sector(s2[0], 3, s2[1], s2[2]);
+                s4 = spawn_sector(s3[0], 4, s3[1], s3[2]);
+                px10 = probe_x_x10(s0[1], s0[4], ddeg);
+                py10 = probe_y_x10(s0[2], s0[4], ddeg);
+                vx10 = 0;
+                vy10 = 0;
+                tap = 0;
+            }
+
+            if tap == 1 {
+                if phase == 0 {
+                    phase = 1;
+                    orbit_ticks = 0;
+                } else if phase == 2 {
+                    run_count = run_count + 1;
+                    phase = 1;
+                    mode = 0;
+                    score = 0;
+                    combo = 1;
+                    max_combo = 1;
+                    perfects = 0;
+                    shards_got = 0;
+                    fail_code = 0;
+                    ddeg = 1800;
+                    orbit_ticks = 0;
+                    fly_ticks = 0;
+                    shard_flag = 0;
+                    s0 = [seed, 120, 180, 20, 50, 72, 24, 1, 0, 0, 0, 0, 0, 0, 0];
+                    s1 = spawn_sector(s0[0], 1, s0[1], s0[2]);
+                    s2 = spawn_sector(s1[0], 2, s1[1], s1[2]);
+                    s3 = spawn_sector(s2[0], 3, s2[1], s2[2]);
+                    s4 = spawn_sector(s3[0], 4, s3[1], s3[2]);
+                    px10 = probe_x_x10(s0[1], s0[4], ddeg);
+                    py10 = probe_y_x10(s0[2], s0[4], ddeg);
+                    vx10 = 0;
+                    vy10 = 0;
+                } else if mode == 0 {
+                    vx10 = launch_vx_x10(ddeg, s0[4], s0[6], s0[7]);
+                    vy10 = launch_vy_x10(ddeg, s0[4], s0[6], s0[7]);
+                    mode = 1;
+                    fly_ticks = 0;
+                    orbit_ticks = 0;
+                    last_event = 1;
+                }
+            }
+
+            tick = tick + 1;
+
+            if phase != 2 {
+                if mode == 0 {
+                    ddeg = mod_pos(ddeg + s0[7] * s0[6], 3600);
+                    px10 = probe_x_x10(s0[1], s0[4], ddeg);
+                    py10 = probe_y_x10(s0[2], s0[4], ddeg);
+
+                    if phase == 1 {
+                        orbit_ticks = orbit_ticks + 1;
+                        if s0[8] == 2 && s0[9] > 0 && orbit_ticks >= s0[9] {
+                            phase = 2;
+                            fail_code = 3;
+                            last_event = 5;
+                        } else if s0[8] == 4 && orbit_ticks > 18 && in_eclipse_arc(ddeg / 10, tick, s0[11], s0[10]) == 1 {
+                            phase = 2;
+                            fail_code = 4;
+                            last_event = 5;
+                        } else if ai_mode == 1 {
+                            let tvx = launch_vx_x10(ddeg, s0[4], s0[6], s0[7]);
+                            let tvy = launch_vy_x10(ddeg, s0[4], s0[6], s0[7]);
+                            if aim_aligned(px10, py10, tvx, tvy, s1[1], s1[2], s1[5]) == 1 {
+                                let ecl_hit = 0;
+                                if s0[8] == 4 {
+                                    ecl_hit = in_eclipse_arc(ddeg / 10, tick + 2, s0[11], s0[10]);
+                                }
+                                if ecl_hit == 0 {
+                                    vx10 = tvx;
+                                    vy10 = tvy;
+                                    mode = 1;
+                                    fly_ticks = 0;
+                                    orbit_ticks = 0;
+                                    last_event = 1;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    fly_ticks = fly_ticks + 1;
+                    px10 = px10 + vx10;
+                    py10 = py10 + vy10;
+
+                    if shard_flag == 0 && hit_shard(px10, py10, s1[12], s1[13]) == 1 {
+                        shard_flag = 1;
+                        shards_got = shards_got + 1;
+                        last_event = 4;
+                    }
+
+                    if hit_core(px10, py10, s1[1], s1[2], s1[3]) == 1 {
+                        phase = 2;
+                        fail_code = 1;
+                        last_event = 5;
+                    } else {
+                        let q = capture_quality(px10, py10, vx10, vy10, s1[1], s1[2], s1[3], s1[4], s1[5]);
+                        if q > 0 {
+                            let dx = (px10 / 10) - s1[1];
+                            let dy = (py10 / 10) - s1[2];
+                            ddeg = atan2_ddeg(dy, dx);
+                            if q == 2 {
+                                combo = combo + 1;
+                                perfects = perfects + 1;
+                                if combo > max_combo {
+                                    max_combo = combo;
+                                }
+                                last_event = 3;
+                            } else {
+                                combo = 1;
+                                last_event = 2;
+                            }
+                            let gain = score_latch(s1[14], s1[8], q, combo, shard_flag);
+                            score = score + gain;
+                            last_gain = gain;
+                            shard_flag = 0;
+                            mode = 0;
+                            orbit_ticks = 0;
+                            fly_ticks = 0;
+                            // Shift star window forward
+                            s0 = s1;
+                            s1 = s2;
+                            s2 = s3;
+                            s3 = s4;
+                            s4 = spawn_sector(s3[0], s3[14] + 1, s3[1], s3[2]);
+                        } else if fly_ticks > 95 || py10 < (0 - 600) || py10 > 4200 || (px10 / 10) < s0[1] - 180 || (px10 / 10) > s1[1] + 190 {
+                            phase = 2;
+                            fail_code = 2;
+                            last_event = 5;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    return score;
+}

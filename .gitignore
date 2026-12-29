@@ -1,0 +1,6 @@
+android_host/target/
+android_host/out/
+*.apk
+*.apk.idsig
+*.keystore
+.DS_Store
